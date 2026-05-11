@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Lebai Teleop</title>
+<link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+
+<header>
+  <h1>Lebai Teleop</h1>
+  <div class="header-right">
+    <span class="kbd-hint">Click &amp; hold buttons, or use the keyboard.</span>
+    <span id="conn" class="badge">connecting…</span>
+  </div>
+</header>
+
+<main>
+
+  <section class="pad-section">
+    <h2>Translation <span class="hint">— move the gripper through space</span></h2>
+
+    <div class="pad-row">
+      <div>
+        <div class="pad-label">XY plane <span class="hint">(top-down view of the table)</span></div>
+        <div class="pad">
+          <button data-axis="yp" data-key="W" class="pad-up">
+            <span class="key">W</span><span class="dir">▲ forward</span><span class="note">+Y</span>
+          </button>
+          <button data-axis="xn" data-key="A" class="pad-left">
+            <span class="key">A</span><span class="dir">◀ left</span><span class="note">−X</span>
+          </button>
+          <span class="pad-center">⊕</span>
+          <button data-axis="xp" data-key="D" class="pad-right">
+            <span class="key">D</span><span class="dir">right ▶</span><span class="note">+X</span>
+          </button>
+          <button data-axis="yn" data-key="S" class="pad-down">
+            <span class="key">S</span><span class="dir">▼ back</span><span class="note">−Y</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="z-stack">
+        <div class="pad-label">Z (height)</div>
+        <button data-axis="zp" data-key="Q" class="tall-btn">
+          <span class="key">Q</span><span class="dir">▲ up</span><span class="note">+Z</span>
+        </button>
+        <button data-axis="zn" data-key="E" class="tall-btn">
+          <span class="key">E</span><span class="dir">▼ down</span><span class="note">−Z</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <section class="pad-section">
+    <h2>Rotation <span class="hint">— change the gripper's orientation</span></h2>
+
+    <div class="pad-row">
+      <div>
+        <div class="pad-label">Tilt <span class="hint">(point the gripper)</span></div>
+        <div class="pad">
+          <button data-axis="rxp" data-key="I" class="pad-up">
+            <span class="key">I</span><span class="dir">▲ tilt fwd</span><span class="note">+RX</span>
+          </button>
+          <button data-axis="ryp" data-key="J" class="pad-left">
+            <span class="key">J</span><span class="dir">◀ tilt L</span><span class="note">+RY</span>
+          </button>
+          <span class="pad-center">↻</span>
+          <button data-axis="ryn" data-key="L" class="pad-right">
+            <span class="key">L</span><span class="dir">tilt R ▶</span><span class="note">−RY</span>
+          </button>
+          <button data-axis="rxn" data-key="K" class="pad-down">
+            <span class="key">K</span><span class="dir">▼ tilt back</span><span class="note">−RX</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="z-stack">
+        <div class="pad-label">Twist <span class="hint">(spin gripper)</span></div>
+        <button data-axis="rzp" data-key="U" class="tall-btn">
+          <span class="key">U</span><span class="dir">↺ CCW</span><span class="note">+RZ</span>
+        </button>
+        <button data-axis="rzn" data-key="O" class="tall-btn">
+          <span class="key">O</span><span class="dir">↻ CW</span><span class="note">−RZ</span>
+        </button>
+      </div>
+    </div>
+  </section>
+
+  <aside class="side-panel">
+
+    <div class="card camera-card">
+      <h3>Snapshot <span id="camera-state" class="hint">—</span></h3>
+      <div class="preview-wrap">
+        <img id="preview-img" alt="">
+        <div id="preview-placeholder" class="placeholder">no snapshot yet</div>
+      </div>
+      <div id="snapshot-name" class="rec-stats">press button to capture</div>
+      <button id="snapshot" class="big-button accent">
+        Take snapshot <span class="kbd">C</span>
+      </button>
+    </div>
+
+    <div class="card">
+      <h3>Speed <span id="speed-val" class="big-num">3</span></h3>
+      <p class="hint">1 = slowest, 9 = fastest. Press 1–9 or use buttons.</p>
+      <div id="speed-buttons" class="speed-row"></div>
+    </div>
+
+    <div class="card">
+      <h3>Gripper</h3>
+      <div id="gripper-val" class="big-num gripper-state">OPEN</div>
+      <button id="gripper-toggle" class="big-button">
+        Toggle <span class="kbd">SPACE</span>
+      </button>
+    </div>
+
+    <div class="card">
+      <h3>Pose</h3>
+      <div class="pose-grid">
+        <div>target XYZ</div><div id="target-xyz" class="mono">—</div>
+        <div>target RxRyRz</div><div id="target-rpy" class="mono">—</div>
+        <div>actual XYZ</div><div id="actual-xyz" class="mono">—</div>
+        <div>actual RxRyRz</div><div id="actual-rpy" class="mono">—</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <button id="return-home" class="big-button accent">
+        Return to start position
+        <span class="hint">joint home</span>
+      </button>
+      <button id="reset-target" class="big-button">
+        Reset target to actual <span class="kbd">R</span>
+      </button>
+      <button id="stop" class="big-button danger">STOP all motion</button>
+    </div>
+
+    <div class="card hint">
+      <strong>Safety:</strong> motion stops automatically if the browser
+      stops sending heartbeats (tab closed, network lost). Targets are
+      clamped to a configured SAFE_BOX; tune it in <code>app.py</code> before
+      first use.
+    </div>
+
+  </aside>
+
+</main>
+
+<script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html>
