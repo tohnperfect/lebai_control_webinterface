@@ -32,25 +32,31 @@ Before first use, edit the constants at the top of [`app.py`](app.py)
 (and [`keyboard_teleop.py`](keyboard_teleop.py) if you use it):
 
 - `ROBOT_IP` — the arm's IP address.
-- `CAMERA_URL` — the HTTP camera server (same one used by
-  `grasp to the bowl.py`). Snapshots use
-  `/cameras/start_all` once at startup and `/cameras/{id}/frame/color?format=jpeg`
-  per snapshot request.
-- `INITIAL_JOINTS` — the joint configuration used by **Return to start
-  position**. Copied verbatim from `grasp to the bowl.py`; change here to
-  match your table setup.
+- `CAMERA_URL` — the HTTP camera server (same one used by `snapshot.py`
+  and `grasp to the bowl.py`). The web app calls `/cameras/start_all`
+  once at launch, runs a warmup loop until frames are flowing, then
+  serves `/cameras/{id}/frame/color?format=jpeg` on each snapshot press.
+- `INITIAL_JOINTS` — joint configuration used by **Return to start
+  position** (stage 1). Copied verbatim from `grasp to the bowl.py`.
+- `HOME_TCP_OFFSET` — TCP-space offset applied *after* the joint home
+  (stage 2). Defaults to `{x: 0, y: 0, z: -0.15}` so the gripper drops
+  15 cm toward the table once it's at the joint home. Set the axis you
+  want to slide along; leave the others at 0.
 - `SAFE_BOX` — XYZ clamp on the commanded TCP pose, in meters, base frame.
   **This is the only software guard between the operator and a crash —
-  tune it for your table layout before letting the arm move.**
+  tune it for your table layout before letting the arm move.** Also
+  clamps the home-stage-2 target.
 - `TRANSLATION_STEP`, `ROTATION_STEP` — per-tick deltas at speed = 1.
   Final speed = `STEP × 30 Hz × speed_scale`.
 
 The robot and camera connect independently on startup. If either fails the
 app keeps running:
 
-- **No robot** → simulation mode: target pose still moves, but no `movej` is
-  sent and the home button reports "robot not connected".
-- **No camera** → the snapshot button disables itself.
+- **No robot** → simulation mode: target pose still moves, but no `movej`
+  is sent and the home button reports "robot not connected".
+- **No camera** or **warmup failed** → the snapshot button stays disabled
+  and the camera state in the header shows the reason (`offline` /
+  `warmup failed`). Hover the badge for the underlying error.
 
 ## Run
 
@@ -74,6 +80,11 @@ stops on its own. There's also a red **STOP** button.
 
 #### Snapshots
 
+The camera stream is started **once** at app launch and a background
+warmup loop watches `frame_number` advance until it's confident the
+pipeline is live (≈1 s). During warmup the snapshot button is greyed
+out and the camera badge shows `warming up…`; once ready it shows `ready`.
+
 Press **Take snapshot** (button or `C` key) to capture one fresh frame
 from the camera. The frame is displayed in the side-panel preview and
 saved to `snapshots/` next to `app.py`:
@@ -92,15 +103,37 @@ target pose, gripper state, speed, and whatever the SDK exposes via
 Policy training pipelines consume).
 
 There is no continuous recording or live video feed — capture happens only
-when you press the button.
+when you press the button. On clean exit the app sends `stop_all` to the
+camera server so the next launch starts from a clean state; if the app
+crashes hard, the next `start()` does `stop_all → start_all` to clear
+any zombie state from the previous run.
 
 #### Return to start position
 
 The blue **Return to start position** button at the bottom of the side
-panel issues a joint-space `movej` to `INITIAL_JOINTS` (the same
-configuration used by `grasp to the bowl.py`'s `robot.joints(INITIAL_JOINTS)`).
-The request blocks until the move finishes; the teleop control loop pauses
-while it runs so it doesn't fight the home motion.
+panel performs a two-stage move:
+
+1. **Stage 1 — joint home**: `movej(INITIAL_JOINTS, …)` + `wait_move`
+   (same call as `robot.joints(INITIAL_JOINTS)` in `grasp to the bowl.py`).
+   Predictable because no IK choice is involved.
+2. **Stage 2 — TCP offset**: reads the resulting TCP pose, adds
+   `HOME_TCP_OFFSET` (defaults to −15 cm on Z), clamps to `SAFE_BOX`, and
+   moves there. Lands the gripper close to the workspace ready to teleop.
+
+The whole request blocks until both moves finish. The teleop control
+loop pauses (via a `homing` flag) so it doesn't fight the home moves on
+the SDK. Each stage prints a `[home] …` line to the terminal so you can
+see what happened — useful when the offset gets clamped by `SAFE_BOX` or
+the SDK rejects the offset pose for IK reasons.
+
+#### IK failure handling
+
+If `movej` rejects a target during teleop (e.g.
+`KdlErr("kinematics_inverse")`), the control loop rolls `target` back to
+the last pose the SDK accepted instead of leaving it where the held key
+last pushed it. The arm "sits" at the limit and the operator can release
+or press a different axis; the terminal logs the rejection at most once
+per second.
 
 ### Terminal
 
@@ -130,13 +163,17 @@ Both interfaces use the same bindings:
 ```
 app.py                  Flask backend: control loop, snapshot, HTTP API
 keyboard_teleop.py      Standalone terminal teleop (no camera)
+snapshot.py             Standalone single-shot capture script. The
+                        warmup logic in app.py's CameraClient mirrors
+                        this — start the stream, watch frame_number tick
+                        forward, then trust the frames.
 grasp to the bowl.py    Reference: object-detection grasp pipeline. The
-                        CameraClient and INITIAL_JOINTS in app.py come
-                        from this file.
+                        CameraClient and INITIAL_JOINTS in app.py also
+                        come from this file.
 templates/index.html    Web UI markup
 static/style.css        Web UI styles
 static/script.js        Browser input, snapshot, state sync
-snapshots/              Created on first snapshot (add to .gitignore)
+snapshots/              Captured frames + states.jsonl (gitignored)
 ```
 
 See [CLAUDE.md](CLAUDE.md) for the architecture notes (control loop,
