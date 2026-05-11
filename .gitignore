@@ -1,0 +1,18 @@
+# Captured frames and per-snapshot state, created by /api/snapshot.
+snapshots/
+
+# Stale directory from an earlier version of the recording flow; kept
+# out of git so leftover files don't get committed.
+recordings/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+.DS_Store

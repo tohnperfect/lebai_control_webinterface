@@ -15,6 +15,7 @@ Run:
     open http://localhost:5000
 """
 
+import atexit
 import base64
 import json
 import math
@@ -55,6 +56,14 @@ INITIAL_JOINTS = [
     math.radians(-45), math.radians(-90), 0.0,
 ]
 
+# After the joint-space move to INITIAL_JOINTS, slide the TCP by this
+# offset (meters, base frame) for the final home pose. Z is the vertical
+# axis on the Lebai base frame, so -0.15 here drops the gripper 15 cm
+# toward the table — what the operator perceives as "down".
+# If you want a horizontal slide instead, set 'y' (forward/back from
+# the operator) or 'x' (left/right) and leave 'z' at 0.
+HOME_TCP_OFFSET = {'x': 0.0, 'y': 0.0, 'z': -0.15}
+
 GRIPPER_FORCE      = 10
 GRIPPER_OPEN_AMP   = 100
 GRIPPER_CLOSED_AMP = 0
@@ -94,6 +103,10 @@ speed_scale = 3.0
 gripper_open = True
 target: dict | None = None
 actual: dict | None = None
+# The most recent `target` the SDK accepted (movej returned without error).
+# On an IK failure we revert `target` to this so held axes can't keep
+# marching the commanded pose into unreachable space tick after tick.
+last_good_target: dict | None = None
 last_heartbeat = 0.0
 robot = None
 robot_connected = False
@@ -101,10 +114,13 @@ program_quit = False
 homing = False   # set while /api/return-home is executing the joint move
 
 # Camera state. We don't keep a preview buffer — snapshots are captured
-# on demand and returned to the browser inline.
+# on demand and returned to the browser inline. Warmup runs once at app
+# launch in a background thread; snapshots are gated on it completing.
 camera_lock = threading.Lock()
 camera = None
 camera_connected = False
+camera_warmed_up = False
+camera_warmup_error: str | None = None   # None while in-progress or successful; string on failure
 
 
 def read_tcp_pose(lebai):
@@ -146,21 +162,32 @@ def read_kin(lebai) -> dict:
 
 
 # ========== Camera client ==========
-# Mirrors the camera HTTP client in "grasp to the bowl.py" but only the
-# color-frame path is needed here. We pull one frame on demand each time the
-# user presses the snapshot button — no continuous streaming.
+# Mirrors the camera HTTP client used in snapshot.py and "grasp to the bowl.py"
+# — only the color-frame path is needed here. The camera is started once at
+# app launch and a background warmup loop watches frame_number tick forward
+# before snapshots are allowed; without this the first few responses can be
+# the firmware-cached frame from before the stream restart, or a leftover
+# frame from a previous client.
 class CameraClient:
-    # POST body for /cameras/start_all. Kept as a class attribute so init
-    # and the per-snapshot restart can't drift apart.
+    # Match snapshot.py and grasp_to_the_bowl.py exactly: both enable
+    # color *and* depth. Enabling color-only sometimes leaves the camera
+    # server in a state where /frame/color returns a stale buffered frame
+    # forever (warmup never sees frame_number advance). We don't use the
+    # depth feed here, but enabling it makes the color stream actually run.
     START_CONFIG = {
         "enable_color": True,
-        "enable_depth": False,
+        "enable_depth": True,
         "color_config": {"width": 640, "height": 480, "fps": 30},
+        "depth_config": {"width": 640, "height": 480, "fps": 30},
     }
-    # Time the camera needs after start_all before /frame/color returns a
-    # truly fresh frame. Tune up if snapshots still look stale; the user
-    # only pays this latency on the manual button press.
-    SETTLE_S = 0.5
+    # Distinct frames we need to see during warmup before we trust the
+    # stream. 20 ≈ 0.7 s at 30 FPS — long enough for the pipeline to be
+    # live, short enough that the user isn't waiting visibly. snapshot.py
+    # uses 60 because it also waits for auto-exposure to settle on a
+    # one-shot save; here the user retakes if exposure is off.
+    WARMUP_FRAMES = 20
+    # Safety cap so warmup can't hang forever if frames aren't advancing.
+    WARMUP_MAX_POLLS = 300
 
     def __init__(self, url=CAMERA_URL):
         self.url = url.rstrip('/')
@@ -168,17 +195,21 @@ class CameraClient:
         self.cid: str | None = None
 
     def start(self):
-        """One-time setup at app launch: enable the stream and find the
-        camera id. /api/snapshot re-issues start_all on every press."""
-        self._post_start_all()
-        cams_resp = self.s.get(f"{self.url}/cameras", timeout=5)
-        cams_resp.raise_for_status()
-        cams = cams_resp.json()
-        if not cams:
-            raise RuntimeError("camera server returned no cameras")
-        self.cid = cams[0]['serial_number']
+        """One-time at app launch: enable the stream and pick a camera.
 
-    def _post_start_all(self):
+        We always stop_all *before* start_all. If a previous client (or a
+        previous run of this app) left the stream in a started state with
+        a stuck pipeline, a fresh start_all alone is treated as a no-op by
+        the server — frame_number never advances. stop_all clears that
+        state so the subsequent start_all genuinely (re)initialises capture.
+        """
+        try:
+            self.s.post(f"{self.url}/cameras/stop_all", timeout=5)
+        except Exception as e:
+            # No prior session to stop — usually fine.
+            print(f"  pre-start stop_all warning: {e}")
+        time.sleep(0.2)  # let the server fully tear the pipeline down
+
         r = self.s.post(
             f"{self.url}/cameras/start_all",
             json=self.START_CONFIG,
@@ -186,50 +217,131 @@ class CameraClient:
         )
         r.raise_for_status()
 
+        resp = self.s.get(f"{self.url}/cameras", timeout=5)
+        resp.raise_for_status()
+        cams = resp.json()
+        if not cams:
+            raise RuntimeError("camera server returned no cameras")
+        self.cid = cams[0]['serial_number']
+
+    def stop(self):
+        """Best-effort shutdown so the next app launch starts from a clean
+        slate. Called from atexit."""
+        try:
+            self.s.post(f"{self.url}/cameras/stop_all", timeout=2)
+        except Exception:
+            pass
+
+    def warmup(self):
+        """Block until the server is producing fresh frames.
+
+        We poll /frame/color and watch `frame_number` advance. If the
+        server doesn't include `frame_number` we fall back to comparing
+        the JPEG payload — slower but works on any camera server.
+
+        Same intent as snapshot.py's warmup loop, with progress logging
+        so the operator can see if it's stuck and why."""
+        last_marker = None
+        fresh = 0
+        first_keys_logged = False
+        used_fallback = False
+
+        for i in range(self.WARMUP_MAX_POLLS):
+            try:
+                cj = self._fetch_color_json()
+            except Exception as e:
+                if i < 3:
+                    print(f"  warmup poll {i} HTTP error: {e}")
+                continue
+
+            if not first_keys_logged:
+                print(f"  warmup: first response keys={list(cj.keys())}, "
+                      f"frame_number={cj.get('frame_number')!r}")
+                first_keys_logged = True
+
+            # Primary signal: frame_number (matches snapshot.py).
+            marker = cj.get('frame_number')
+            if marker is None:
+                # Fallback: a short prefix of the base64 JPEG. If the data
+                # changes between polls the bytes will differ.
+                if not used_fallback:
+                    print("  warmup: no frame_number field, falling back to JPEG-byte comparison")
+                    used_fallback = True
+                data = cj.get('data')
+                marker = data[:64] if isinstance(data, str) else None
+
+            if last_marker is not None and marker is not None and marker != last_marker:
+                fresh += 1
+                if fresh >= self.WARMUP_FRAMES:
+                    print(f"  warmup done: saw {fresh} fresh frames in {i + 1} polls")
+                    return
+            last_marker = marker
+
+            # Progress every ~1 s of polling at typical latency. Stays
+            # quiet if everything is fine and warmup finishes quickly.
+            if (i + 1) % 30 == 0:
+                print(f"  warmup progress: {i + 1} polls, {fresh}/{self.WARMUP_FRAMES} fresh frames")
+
+        raise RuntimeError(
+            f"warmup gave up after {self.WARMUP_MAX_POLLS} polls "
+            f"(only saw {fresh}/{self.WARMUP_FRAMES} fresh frames)"
+        )
+
     def color_jpeg(self) -> bytes:
-        """Fetch a current color JPEG.
+        return base64.b64decode(self._fetch_color_json()['data'])
 
-        The original problem: if nothing has polled `/frame/color` for a
-        while, the camera server's buffer can be from a previous session
-        entirely (e.g. when `grasp to the bowl.py` last ran). `grasp to
-        the bowl.py` never hits this because its tight loop keeps the
-        stream alive. We poll only on user button press, so we explicitly
-        wake the stream every time: re-POST start_all, sleep long enough
-        for the camera to actually capture a new frame, then fetch.
-        """
-        self._post_start_all()
-        time.sleep(self.SETTLE_S)
-        return self._fetch_color_jpeg()
-
-    def _fetch_color_jpeg(self) -> bytes:
-        # Cache-bust query + no-cache header in case any HTTP-level cache
-        # sits between us and the camera server.
+    def _fetch_color_json(self) -> dict:
         r = self.s.get(
             f"{self.url}/cameras/{self.cid}/frame/color",
-            params={"format": "jpeg", "_t": str(time.time_ns())},
-            headers={"Cache-Control": "no-cache"},
+            params={"format": "jpeg"},
             timeout=CAMERA_REQUEST_TIMEOUT_S,
         )
         r.raise_for_status()
-        return base64.b64decode(r.json()['data'])
+        return r.json()
 
 
 def init_camera():
-    """Start the camera server stream. On failure the app keeps running;
-    the snapshot endpoint just returns 503 instead of taking the process down."""
-    global camera, camera_connected
+    """Start the camera server stream once at app launch and kick off a
+    background warmup thread. On connection failure the app keeps running;
+    the snapshot endpoint returns 503 instead of taking the process down."""
+    global camera, camera_connected, camera_warmed_up, camera_warmup_error
     try:
         c = CameraClient(CAMERA_URL)
         c.start()
         with camera_lock:
             camera = c
             camera_connected = True
-        print(f"Camera connected: {c.cid}")
+            camera_warmed_up = False
+            camera_warmup_error = None
+        # Stop the stream on clean exit so the next launch isn't blocked
+        # by a "still started" pipeline (the bug that caused warmup to fail).
+        atexit.register(c.stop)
+        print(f"Camera connected: {c.cid}. Warming up...")
+        threading.Thread(target=_camera_warmup_thread, args=(c,), daemon=True).start()
     except Exception as e:
         print(f"Camera connection failed: {e}")
         print("Continuing without camera (snapshot disabled).")
         with camera_lock:
             camera_connected = False
+            camera_warmed_up = False
+            camera_warmup_error = str(e)
+
+
+def _camera_warmup_thread(c: CameraClient):
+    """Runs once at startup. Snapshots stay disabled until this finishes."""
+    global camera_warmed_up, camera_warmup_error
+    try:
+        c.warmup()
+        with camera_lock:
+            camera_warmed_up = True
+            camera_warmup_error = None
+        print("Camera warmup complete; snapshots enabled.")
+    except Exception as e:
+        msg = str(e)
+        print(f"Camera warmup failed: {msg}")
+        with camera_lock:
+            camera_warmed_up = False
+            camera_warmup_error = msg
 
 
 def init_robot():
@@ -267,8 +379,9 @@ def control_loop():
     While `homing` is set the loop skips both integration and the SDK calls,
     so the /api/return-home request thread can drive a joint move without
     racing with our streaming TCP-pose moves."""
-    global actual
+    global actual, last_good_target
     next_tick = time.monotonic()
+    last_err_log_t = 0.0
     while not program_quit:
         tgt_copy = None
         with state_lock:
@@ -299,8 +412,23 @@ def control_loop():
         if tgt_copy is not None and robot_connected:
             try:
                 robot.movej(tgt_copy, JOINT_ACC, JOINT_VEL, 0, BLEND_RADIUS)
+                with state_lock:
+                    last_good_target = dict(tgt_copy)
             except Exception as e:
-                print(f"  movej error: {e}")
+                # Most common cause: KdlErr("kinematics_inverse") — the
+                # requested TCP pose has no IK solution from the current
+                # joint config. If we leave `target` where it is, the next
+                # held-key tick pushes it further into unreachable space
+                # and we re-fail forever. Snap target back to the last
+                # pose the SDK accepted; the held key is effectively
+                # ignored until the user releases or pushes a different axis.
+                with state_lock:
+                    if last_good_target is not None and target is not None:
+                        target.update(last_good_target)
+                now = time.monotonic()
+                if now - last_err_log_t > 1.0:
+                    print(f"  movej rejected, target reverted: {e}")
+                    last_err_log_t = now
 
         next_tick += PERIOD_S
         sleep_for = next_tick - time.monotonic()
@@ -334,6 +462,8 @@ def api_state():
         }
     with camera_lock:
         payload['camera_connected'] = camera_connected
+        payload['camera_warmed_up'] = camera_warmed_up
+        payload['camera_warmup_error'] = camera_warmup_error
     return jsonify(payload)
 
 
@@ -387,7 +517,7 @@ def api_speed():
 def api_reset_target():
     """Resync the commanded target to wherever the robot actually is.
     Use when the target has drifted (e.g. after hitting a joint limit)."""
-    global target
+    global target, last_good_target
     with state_lock:
         r = robot
         connected = robot_connected
@@ -399,17 +529,23 @@ def api_reset_target():
         return jsonify({'ok': False, 'error': str(e)}), 500
     with state_lock:
         target = pose
+        last_good_target = dict(pose)
     return jsonify({'ok': True, 'target': pose})
 
 
 @app.post('/api/return-home')
 def api_return_home():
-    """Move the arm to INITIAL_JOINTS via a joint-space movej (same call as
-    `robot.joints(INITIAL_JOINTS)` in grasp_to_the_bowl.py). This blocks
-    until the move finishes. While in flight the control loop pauses (via
-    the `homing` flag) so its streaming TCP-pose moves don't race the
-    joint move."""
-    global target, actual, homing
+    """Two-stage home:
+      1. Joint-space movej to INITIAL_JOINTS (same call as
+         `robot.joints(INITIAL_JOINTS)` in grasp_to_the_bowl.py). Predictable
+         because the SDK doesn't have to pick an IK solution.
+      2. TCP-pose movej that applies HOME_TCP_OFFSET to the resulting pose
+         — currently slides Y by -15 cm so the gripper ends up near the
+         workspace, ready for teleop without a manual drop.
+    Blocks until both moves finish. While in flight the control loop pauses
+    (via the `homing` flag) so its streaming TCP-pose moves don't race
+    these moves on the SDK."""
+    global target, actual, homing, last_good_target
     with state_lock:
         if homing:
             return jsonify({'ok': False, 'error': 'already homing'}), 409
@@ -420,16 +556,51 @@ def api_return_home():
         homing = True
 
     try:
+        # --- Stage 1: joint-space home ---
+        print("[home] stage 1: joint move to INITIAL_JOINTS")
         mid = r.movej(INITIAL_JOINTS, JOINT_ACC, JOINT_VEL, 0, BLEND_RADIUS)
         try:
             r.wait_move(mid)
         except Exception as e:
-            print(f"  wait_move warning: {e}")
+            print(f"[home] wait_move (joints) warning: {e}")
+
+        # --- Stage 2: TCP offset from the joint home ---
+        try:
+            after_joints = read_tcp_pose(r)
+            offset_pose = dict(after_joints)
+            for axis, delta in HOME_TCP_OFFSET.items():
+                offset_pose[axis] = offset_pose.get(axis, 0.0) + delta
+            unclamped = dict(offset_pose)
+            clamp_pose(offset_pose)
+            if (offset_pose['x'], offset_pose['y'], offset_pose['z']) != \
+               (unclamped['x'], unclamped['y'], unclamped['z']):
+                print(f"[home] offset clamped by SAFE_BOX: "
+                      f"want=({unclamped['x']:.3f},{unclamped['y']:.3f},{unclamped['z']:.3f}) "
+                      f"got=({offset_pose['x']:.3f},{offset_pose['y']:.3f},{offset_pose['z']:.3f})")
+            print(f"[home] stage 2: TCP offset {HOME_TCP_OFFSET} "
+                  f"from ({after_joints['x']:.3f},{after_joints['y']:.3f},{after_joints['z']:.3f}) "
+                  f"to ({offset_pose['x']:.3f},{offset_pose['y']:.3f},{offset_pose['z']:.3f})")
+            mid2 = r.movej(offset_pose, JOINT_ACC, JOINT_VEL, 0, BLEND_RADIUS)
+            try:
+                r.wait_move(mid2)
+                print("[home] stage 2 complete")
+            except Exception as e:
+                print(f"[home] wait_move (offset) warning: {e}")
+        except Exception as e:
+            # Stage 2 failed but stage 1 is done — arm is at the joint home.
+            # Don't abort the whole request; the teleop loop can resume from
+            # wherever the arm actually ended up.
+            print(f"[home] stage 2 FAILED (arm left at joint home): {e}")
+
+        # --- Sync state to wherever the arm actually ended up ---
         try:
             pose = read_tcp_pose(r)
             with state_lock:
                 target = pose
                 actual = dict(pose)
+                # Refresh the IK fallback so a movej failure right after
+                # home reverts to here, not to wherever target was before.
+                last_good_target = dict(pose)
         except Exception as e:
             print(f"  read_tcp_pose after home failed: {e}")
             pose = None
@@ -458,13 +629,16 @@ def api_snapshot():
     (as a base64 data URL) so the UI can display it without a second
     request.
 
-    Expect ~0.5–1 s latency: we re-POST start_all and then wait for the
-    camera to capture a fresh frame, otherwise the response is a stale
-    frame buffered from a previous session (see CameraClient.color_jpeg)."""
+    Gated on the startup warmup having completed (see _camera_warmup_thread);
+    until then the stream may still be serving cached frames from before
+    start_all or from a previous client."""
     with camera_lock:
         c = camera if camera_connected else None
+        warm = camera_warmed_up
     if c is None:
         return jsonify({'ok': False, 'error': 'camera not connected'}), 503
+    if not warm:
+        return jsonify({'ok': False, 'error': 'camera still warming up'}), 503
 
     try:
         jpeg = c.color_jpeg()

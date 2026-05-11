@@ -149,9 +149,20 @@ function updateUI(s) {
   g.classList.toggle("closed", !s.gripper_open);
 
   cameraConnected = !!s.camera_connected;
-  document.getElementById("camera-state").textContent =
-    cameraConnected ? "ready" : "offline";
-  document.getElementById("snapshot").disabled = !cameraConnected;
+  const camWarm = !!s.camera_warmed_up;
+  const camErr = s.camera_warmup_error;
+  const camState = document.getElementById("camera-state");
+  if (!cameraConnected) {
+    camState.textContent = "offline";
+  } else if (camWarm) {
+    camState.textContent = "ready";
+  } else if (camErr) {
+    camState.textContent = "warmup failed";
+    camState.title = camErr;
+  } else {
+    camState.textContent = "warming up…";
+  }
+  document.getElementById("snapshot").disabled = !(cameraConnected && camWarm);
 
   isHoming = !!s.homing;
   const homeBtn = document.getElementById("return-home");
@@ -229,7 +240,8 @@ async function takeSnapshot() {
     snapshotName.textContent = "request error";
   } finally {
     btn.innerHTML = origHTML;
-    btn.disabled = !cameraConnected;
+    // Leave actual enable/disable to the next /api/state poll, which knows
+    // about both camera_connected and camera_warmed_up.
   }
 }
 
