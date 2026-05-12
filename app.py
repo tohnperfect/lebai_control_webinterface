@@ -288,7 +288,51 @@ class CameraClient:
         )
 
     def color_jpeg(self) -> bytes:
-        return base64.b64decode(self._fetch_color_json()['data'])
+        """Fetch the latest color JPEG.
+
+        On 400 we assume another client (e.g. a separate recorder script)
+        ran stop_all between our last fetch and this one — the camera id
+        is still valid but the server says the stream isn't running. We
+        restart the stream and retry once. Subsequent snapshots in the
+        same session go back to a single fast fetch.
+        """
+        try:
+            return base64.b64decode(self._fetch_color_json()['data'])
+        except requests.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status != 400:
+                raise
+            print(f"  /frame/color returned 400 — stream likely stopped by another client; restarting")
+            self._restart_stream()
+            return base64.b64decode(self._fetch_color_json()['data'])
+
+    def _restart_stream(self):
+        """Force a clean re-init of the stream after an external stop_all.
+        Refreshes cid in case the camera was re-enumerated."""
+        try:
+            self.s.post(f"{self.url}/cameras/stop_all", timeout=2)
+        except Exception:
+            pass
+        time.sleep(0.2)
+        r = self.s.post(
+            f"{self.url}/cameras/start_all",
+            json=self.START_CONFIG,
+            timeout=5,
+        )
+        r.raise_for_status()
+        try:
+            cams = self.s.get(f"{self.url}/cameras", timeout=5).json()
+            if cams:
+                new_cid = cams[0]['serial_number']
+                if new_cid != self.cid:
+                    print(f"  camera id changed: {self.cid} -> {new_cid}")
+                    self.cid = new_cid
+        except Exception:
+            pass
+        # Brief settle so the next /frame/color isn't a cached frame from
+        # before the restart. Shorter than a full warmup; we accept the
+        # occasional one-frame staleness on the recovery path.
+        time.sleep(0.5)
 
     def _fetch_color_json(self) -> dict:
         r = self.s.get(
